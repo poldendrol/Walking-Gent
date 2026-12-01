@@ -1,0 +1,38 @@
+name: Sync walks from Strava
+
+# Garmin Connect (or any app) auto-uploads walks to Strava; this pulls them in
+# every 30 minutes. Needs the STRAVA_SYNC secret (made by the app's
+# "Set up automatic sync"). Run it by hand from the Actions tab to sync now.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "7,37 * * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: strava-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install cryptography
+      - run: python scripts/sync_strava.py
+        env:
+          STRAVA_SYNC: ${{ secrets.STRAVA_SYNC }}
+      - name: Commit synced walks
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/strava.enc.json sync/ 2>/dev/null || true
+          git diff --cached --quiet && exit 0
+          git commit -m "Sync walks from Strava"
+          for i in 1 2 3; do git pull --rebase origin main && git push && exit 0; sleep 5; done
+          exit 1

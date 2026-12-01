@@ -1748,6 +1748,7 @@ function openExplore() {
       <span class="li-text"><strong>${esc(h.name)}</strong>${bar(st.done, st.total)}<span>${st.done} of ${st.total} streets · ${(st.len / 1000).toFixed(1)} km</span></span>
       <span class="dist">${Math.floor(100 * st.done / Math.max(1, st.total))}%</span></button></li>`).join("")}</ul>
     <div class="group-h">Your walks</div>
+    ${syncCard()}
     <div class="row-actions">
       <button class="btn primary" id="gpxBtn" style="box-shadow:none">Import walks</button>
       <button class="btn" id="expExport">Back up progress</button>
@@ -1755,7 +1756,7 @@ function openExplore() {
     </div>
     <label class="layer-row"><span class="li-text"><strong>Keep the screen on</strong><span class="saved" style="display:block">While your location is on, so your walk keeps being recorded</span></span>
       <span class="switch"><input type="checkbox" id="wakeCb" ${exp.wake ? "checked" : ""} aria-label="Keep the screen on"><span></span></span></label>
-    <p class="saved">Your walk is recorded only while this page is open with your location on. <b>Import walks</b> takes GPX files (Strava, Komoot…) and Google location history: the Timeline export from Google Maps on your phone (Settings › Location › Timeline › Export) or Takeout's Records.json and Semantic Location History files. Only walking counts. Everything stays on this phone.</p>
+    <p class="saved">This page records your walk only while it's open with your location on. With <b>automatic sync</b>, walks recorded by your Garmin (or any app that uploads to Strava) show up here by themselves. <b>Import walks</b> takes GPX files (Strava, Komoot…) and Google location history: the Timeline export from Google Maps on your phone (Settings › Location › Timeline › Export) or Takeout's Records.json and Semantic Location History files. Only walking counts. Everything stays on this phone.</p>
     <div class="row-actions"><button class="btn" id="expReset">Start over</button></div>
     <p class="saved">${esc(EX.source)} · ${EX.generated || ""}</p>`;
   const B = $("sheetBody");
@@ -1763,11 +1764,12 @@ function openExplore() {
   if ($("nearestBtn")) $("nearestBtn").onclick = showNearest;
   $("gpxBtn").onclick = () => $("gpxFile").click();
   $("expExport").onclick = exportExp;
+  wireSyncCard();
   $("expImport").onclick = () => $("expFile").click();
   $("wakeCb").onchange = e => { exp.wake = e.target.checked; saveExp(); exp.wake ? keepAwake() : (wakeLock && wakeLock.release(), wakeLock = null); };
   $("expReset").onclick = e => {
     if (e.target.dataset.c !== "1") { e.target.dataset.c = "1"; e.target.textContent = "Tap again to erase all progress"; return; }
-    exp = { track: [], manual: [], ach: {}, hoodsDone: {}, streetsDone: {}, found: {}, wake: exp.wake, seenIntro: true }; saveExp(true);
+    exp = { track: [], manual: [], ach: {}, hoodsDone: {}, streetsDone: {}, found: {}, wake: exp.wake, seenIntro: true, sync: { key: exp.sync.key, ids: [] } }; saveExp(true);
     visited.clear(); saveVisited(); refreshDiscoveries();
     for (const s of EX.streets) { s.seen.fill(0); s.hits = 0; s.manual = false; }
     restyle(EX.streets); updateBrand(); openExplore(); status("Progress erased. Ghent is new again.");
@@ -2007,10 +2009,174 @@ $("expFile").onchange = async e => {
     exp.track = exp.track.concat(j.track);
     exp.manual = [...new Set([...exp.manual, ...(j.manual || [])])];
     for (const k of ["ach", "hoodsDone", "streetsDone", "found"]) for (const id in j[k] || {}) exp[k][id] = Math.min(exp[k][id] || Infinity, j[k][id]);
+    if (j.sync) { exp.sync.key = exp.sync.key || j.sync.key; exp.sync.ids = [...new Set([...exp.sync.ids, ...(j.sync.ids || [])])]; }
     replayTrack(); EX.streets.forEach(s => (s.manual = exp.manual.includes(s.id)));
     saveExp(true); restyle(EX.streets); checkProgress(true); openExplore(); status("Progress restored");
   } catch (err) { status("That file isn't a Ghent Walk progress backup."); }
 };
+
+// ---- automatic sync: Garmin → Strava → GitHub Action → this app ----
+// A scheduled GitHub Action (scripts/sync_strava.py) pulls new walks from Strava every
+// 30 minutes into data/strava.enc.json, encrypted with a key that only this phone and the
+// STRAVA_SYNC secret know. The app fetches it on open and imports walks it hasn't seen.
+const SYNC_URL = "data/strava.enc.json";
+const SYNC_RECHECK_MS = 3 * 60 * 1000;
+exp.sync = Object.assign({ key: null, ids: [] }, exp.sync || {});
+const REPO = (() => {
+  const gh = location.hostname.endsWith(".github.io");
+  const o = gh ? location.hostname.split(".")[0] : "poldendrol";
+  const r = (gh && location.pathname.split("/").filter(Boolean)[0]) || "Walking-Gent";
+  return `https://github.com/${o}/${r}`;
+})();
+const APP_URL = location.origin + location.pathname;
+let syncInfo = null, syncBusy = false, syncChecked = 0;
+const b64uDec = s => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), c => c.charCodeAt(0));
+const b64uEnc = b => btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+async function openSealed(env, keyB64) {
+  const key = await crypto.subtle.importKey("raw", b64uDec(keyB64), "AES-GCM", false, ["decrypt"]);
+  let raw = await crypto.subtle.decrypt({ name: "AES-GCM", iv: b64uDec(env.iv) }, key, b64uDec(env.ct));
+  if (env.z === "gzip") raw = await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+  return JSON.parse(new TextDecoder().decode(raw));
+}
+async function syncNow(manual) {
+  if (!exp.sync.key || !EX || syncBusy) return;
+  syncBusy = true; syncChecked = Date.now();
+  try {
+    const r = await fetch(SYNC_URL + "?t=" + Date.now(), { cache: "no-store" });
+    if (!r.ok) { syncInfo = { none: true }; if (manual) status("No walks synced yet. The first sync runs within 30 minutes of adding the secret.", 7000); return; }
+    let data;
+    try { data = await openSealed(await r.json(), exp.sync.key); }
+    catch (e) { syncInfo = { badKey: true }; if (manual) status("Your sync key doesn't open the synced walks. Paste the key from the phone where you set it up.", 8000); return; }
+    const acts = data.activities || [];
+    syncInfo = { generated: data.generated, count: acts.length };
+    const have = new Set(exp.sync.ids), fresh = acts.filter(a => !have.has(a.id));
+    if (!fresh.length) { if (manual) status("You're up to date: no new walks from Strava.", 5000); return; }
+    const changed = new Set(), foundBefore = Object.keys(exp.found).length, doneBefore = totals().namesDone;
+    let pts = 0;
+    for (const a of fresh) {
+      const t0 = Date.parse(a.start) || null, seg = [];
+      for (let i = 0; i + 2 < a.p.length; i += 3) seg.push([a.p[i] / 1e5, a.p[i + 1] / 1e5, t0 ? t0 + 1000 * a.p[i + 2] : null]);
+      pts += importSegments([seg], changed);
+      exp.sync.ids.push(a.id);
+    }
+    saveExp(true);
+    restyle(changed); checkProgress(false); refreshDiscoveries();
+    const ns = totals().namesDone - doneBefore, nf = Object.keys(exp.found).length - foundBefore;
+    status(`Synced ${fresh.length} walk${fresh.length === 1 ? "" : "s"} from Strava${pts ? ` · ${ns} new street${ns === 1 ? "" : "s"} explored` : " (none inside the ring)"}${nf ? ` · ${nf} new discoveries` : ""}`, 7000);
+  } catch (e) { console.warn("sync failed", e); if (manual) status("Couldn't check for synced walks. Are you online?", 6000); }
+  finally { syncBusy = false; }
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && Date.now() - syncChecked > SYNC_RECHECK_MS) syncNow(false);
+});
+
+function syncCard() {
+  if (!exp.sync.key) return `<div class="fact"><b>Automatic sync from Garmin</b><br>Walks recorded by your Garmin (or any app that uploads to Strava) show up here by themselves, without keeping this page open.
+    <div class="row-actions" style="margin-top:10px"><button class="btn primary" id="syncSetup" style="box-shadow:none">Set up automatic sync</button><button class="btn" id="syncHaveKey">I have a sync key</button></div></div>`;
+  const i = syncInfo || {};
+  const line = i.badKey ? "This phone's sync key doesn't match the synced walks."
+    : i.none ? "Connected. Waiting for the first sync."
+    : i.count != null ? `${i.count} walk${i.count === 1 ? "" : "s"} synced${i.generated ? ` · last new walk synced ${new Date(i.generated).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}` : ""}.`
+    : "Connected.";
+  return `<div class="fact"><b>Automatic sync from Garmin · on</b><br><span class="saved">${esc(line)} Garmin walks reach Strava, then this app within about 30 minutes.</span>
+    <div class="row-actions" style="margin-top:10px"><button class="btn primary" id="syncCheck" style="box-shadow:none">Check now</button><button class="btn" id="syncKeyBtn">Sync key</button><a class="btn" href="${REPO}/actions/workflows/sync-strava.yml" target="_blank" rel="noopener">Sync status</a></div></div>`;
+}
+function wireSyncCard() {
+  const on = (id, f) => { if ($(id)) $(id).onclick = f; };
+  on("syncSetup", openSyncSetup);
+  on("syncHaveKey", openSyncKey);
+  on("syncKeyBtn", openSyncKey);
+  on("syncCheck", async () => { await syncNow(true); if ($("syncCheck")) openExplore(); });
+}
+function syncSheet(title, html) {
+  $("sheetTitle").textContent = title;
+  $("sheetMeta").innerHTML = `<span>Garmin → Strava → Ghent Explorer</span>`;
+  $("sheetBody").innerHTML = html + `<div class="row-actions"><button class="btn" id="syncBack">Back</button></div>`;
+  $("syncBack").onclick = openExplore;
+  openSheet(); setTab("explore"); $("sheetBody").scrollTop = 0;
+}
+function openSyncSetup() {
+  syncSheet("Set up automatic sync", `
+    <div class="fact">Your Garmin already sends walks to Strava if you connect them. A small job on GitHub then copies new walks from Strava into this app every 30 minutes. Setting it up takes about 5 minutes, once.</div>
+    <div class="group-h">1 · Connect Garmin to Strava</div>
+    <p class="saved" style="font-size:14px">Make a free account on <a href="https://www.strava.com" target="_blank" rel="noopener">strava.com</a> if you don't have one. In the <b>Garmin Connect</b> app: More › Settings › Connected Apps › <b>Strava</b> › Connect. New walks from your watch then reach Strava by themselves.</p>
+    <div class="group-h">2 · Make a Strava API app</div>
+    <p class="saved" style="font-size:14px">Open <a href="https://www.strava.com/settings/api" target="_blank" rel="noopener">strava.com/settings/api</a> and fill in:<br>
+      Application Name: <b>Ghent Explorer</b> · Category: <b>Visualizer</b> · Website: <b>${esc(APP_URL)}</b><br>
+      Authorization Callback Domain: <b>${esc(location.hostname)}</b><br>
+      Then copy the <b>Client ID</b> and <b>Client Secret</b> below.</p>
+    <div class="field"><label for="sy-id">Client ID</label><input type="text" id="sy-id" inputmode="numeric" autocomplete="off"></div>
+    <div class="field"><label for="sy-secret">Client Secret</label><input type="text" id="sy-secret" autocomplete="off" spellcheck="false"></div>
+    <div class="row-actions"><button class="btn primary" id="sy-go" style="box-shadow:none">Connect with Strava</button></div>
+    <p class="saved">Strava asks you to allow access to your activities, then sends you back here for the last step. Your secret only goes to Strava and into your own GitHub secret.</p>`);
+  $("sy-go").onclick = () => {
+    const id = $("sy-id").value.trim(), secret = $("sy-secret").value.trim();
+    if (!/^\d+$/.test(id) || secret.length < 20) { status("Paste the Client ID (a number) and the Client Secret from strava.com/settings/api.", 6000); return; }
+    try { sessionStorage.setItem("ghentwalk.stravaSetup", JSON.stringify({ id, secret })); } catch (e) {}
+    const q = new URLSearchParams({ client_id: id, redirect_uri: APP_URL, response_type: "code", approval_prompt: "force", scope: "read,activity:read_all", state: "ghentsync" });
+    location.href = "https://www.strava.com/oauth/authorize?" + q;
+  };
+}
+// Back from Strava's consent page: swap the code for a token if Strava lets the browser, make the key, show the secret.
+function handleStravaReturn() {
+  const q = new URLSearchParams(location.search);
+  if (q.get("state") !== "ghentsync") return false;
+  history.replaceState(null, "", APP_URL + location.hash);
+  let setup = null; try { setup = JSON.parse(sessionStorage.getItem("ghentwalk.stravaSetup") || "null"); sessionStorage.removeItem("ghentwalk.stravaSetup"); } catch (e) {}
+  if (q.get("error") || !q.get("code")) { status("Strava access wasn't allowed, so sync isn't set up.", 7000); openSyncSetup(); return true; }
+  if (!setup) { status("Setup got lost on the way back from Strava. Please try once more.", 7000); openSyncSetup(); return true; }
+  if (!/activity:read_all/.test(q.get("scope") || "")) { status("Tick “View data about your private activities” on Strava, so walks can be synced.", 8000); openSyncSetup(); return true; }
+  const code = q.get("code");
+  syncSheet("Last step: GitHub", `<p class="saved">Finishing the connection with Strava…</p>`);
+  (async () => {
+    let refresh = null;
+    try {
+      const r = await fetch("https://www.strava.com/oauth/token", { method: "POST", body: new URLSearchParams({ client_id: setup.id, client_secret: setup.secret, code, grant_type: "authorization_code" }) });
+      if (r.ok) refresh = (await r.json()).refresh_token || null;
+    } catch (e) { /* Strava may not allow this from a browser; the GitHub job swaps the code instead */ }
+    if (!exp.sync.key) exp.sync.key = b64uEnc(crypto.getRandomValues(new Uint8Array(32)));
+    saveExp(true);
+    const secret = JSON.stringify({ client_id: setup.id, client_secret: setup.secret, key: exp.sync.key, ...(refresh ? { refresh_token: refresh } : { code }) });
+    showSecret(secret, !refresh);
+  })();
+  return true;
+}
+function showSecret(secret, hurry) {
+  syncSheet("Last step: GitHub", `
+    <div class="fact">Strava is connected. Now give the sync job its key, on GitHub. ${hurry ? "<b>Do this in the next few minutes</b>: Strava's one-time code expires soon." : ""}</div>
+    <div class="group-h">1 · Copy this</div>
+    <div class="field"><textarea id="sy-secret-out" rows="4" readonly style="font-family:ui-monospace,monospace;font-size:12px">${esc(secret)}</textarea></div>
+    <div class="row-actions"><button class="btn primary" id="sy-copy" style="box-shadow:none">Copy</button></div>
+    <div class="group-h">2 · Add it as a secret</div>
+    <p class="saved" style="font-size:14px">Open <a href="${REPO}/settings/secrets/actions/new" target="_blank" rel="noopener">your repository's new secret page</a>. Name: <b>STRAVA_SYNC</b>, paste into Secret, tap <b>Add secret</b>.</p>
+    <div class="group-h">3 · Run the first sync</div>
+    <p class="saved" style="font-size:14px">Open <a href="${REPO}/actions/workflows/sync-strava.yml" target="_blank" rel="noopener">Sync walks from Strava</a> and tap <b>Run workflow</b>. About two minutes later your walks are here, and from then on new ones arrive by themselves every 30 minutes.</p>
+    <p class="saved">This phone now holds the key that unlocks your synced walks (the repository is public, so they are stored encrypted). To use another phone, copy the key from Explore › Sync key. Back up progress also saves it.</p>`);
+  $("sy-copy").onclick = async () => {
+    try { await navigator.clipboard.writeText(secret); status("Copied"); }
+    catch (e) { const t = $("sy-secret-out"); t.select(); document.execCommand && document.execCommand("copy"); status("Copied"); }
+  };
+}
+function openSyncKey() {
+  syncSheet("Sync key", `
+    <p class="saved" style="font-size:14px">The sync key unlocks the walks that are synced from Strava. ${exp.sync.key ? "Copy it to use sync on another phone or browser." : "Paste the key from the phone where you set up sync."}</p>
+    ${exp.sync.key ? `<div class="field"><input type="text" id="sy-key" readonly value="${esc(exp.sync.key)}" style="font-family:ui-monospace,monospace;font-size:12px"></div>
+      <div class="row-actions"><button class="btn primary" id="sy-kcopy" style="box-shadow:none">Copy key</button></div>
+      <div class="group-h">Use a different key</div>` : ""}
+    <div class="field"><input type="text" id="sy-knew" placeholder="Paste a sync key" autocomplete="off" spellcheck="false"></div>
+    <div class="row-actions"><button class="btn" id="sy-kuse">Use this key</button>${exp.sync.key ? `<button class="btn" id="sy-koff">Turn sync off on this phone</button>` : ""}</div>`);
+  if ($("sy-kcopy")) $("sy-kcopy").onclick = async () => { try { await navigator.clipboard.writeText(exp.sync.key); status("Copied"); } catch (e) { $("sy-key").select(); } };
+  $("sy-kuse").onclick = async () => {
+    const k = $("sy-knew").value.trim();
+    if (!/^[A-Za-z0-9_-]{43}$/.test(k)) { status("That doesn't look like a sync key.", 5000); return; }
+    exp.sync.key = k; saveExp(true); syncInfo = null;
+    await syncNow(true); openExplore();
+  };
+  if ($("sy-koff")) $("sy-koff").onclick = e => {
+    if (e.target.dataset.c !== "1") { e.target.dataset.c = "1"; e.target.textContent = "Tap again: this phone stops syncing"; return; }
+    exp.sync.key = null; saveExp(true); syncInfo = null; openExplore(); status("Sync is off on this phone. Your explored streets stay.");
+  };
+}
 
 // ---- layers ----
 function toggleStreets() { showStreets = !showStreets; showStreets ? streetLayer.addTo(map) : map.removeLayer(streetLayer); }
@@ -2040,6 +2206,8 @@ const exploreReady = ringReady.then(() => fetch("data/streets.json", { cache: "n
   replayTrack();
   drawExplore();
   checkProgress(true);
+  if (handleStravaReturn()) return;
+  syncNow(false);
   if (!exp.seenIntro) { exp.seenIntro = true; saveExp(); setTimeout(openExplore, 600); }
 }).catch(err => { console.error(err); status("Couldn't load the list of streets.", 6000); });
 

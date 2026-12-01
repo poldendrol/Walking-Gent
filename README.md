@@ -14,6 +14,16 @@ Night shops and geek stores are optional map layers in the Collection tab. Searc
 
 Open `index.html` over HTTPS (for example via GitHub Pages) so the phone can share its location.
 
+## Automatic sync from Garmin (via Strava)
+
+The page can only record GPS while it's open. Walks recorded in the background by a Garmin watch (or any app that uploads to Strava) are synced automatically:
+
+1. Garmin Connect uploads each walk to Strava (Connected Apps › Strava).
+2. The GitHub Action *Sync walks from Strava* (`scripts/sync_strava.py`, every 30 minutes) fetches new Walk/Hike activities, keeps the points inside the ring and writes them to `data/strava.enc.json`, encrypted (AES-GCM) because this repository is public. The latest Strava refresh token is kept encrypted in `sync/strava-state.enc.json`.
+3. The app downloads that file when opened, decrypts it with the key stored on the phone and colours in the streets.
+
+Set it up in the app: Explore › Your walks › *Set up automatic sync*. It walks you through making a Strava API app and gives you the text for one repository secret, `STRAVA_SYNC`.
+
 ## Data
 
 - `data/streets.json`: every named walkable street inside the ring from OpenStreetMap, cut into pieces per neighbourhood, with sample points every 15 m for GPS matching. Built by `scripts/fetch_streets.py` (GitHub Action *Update streets data*, runs on changes to the script or by hand). Neighbourhoods come from Stad Gent's open data (*statistische-sectoren-gent*).
