@@ -14,6 +14,12 @@ Night shops and geek stores are optional map layers in the Collection tab. Searc
 
 Open `index.html` over HTTPS (for example via GitHub Pages) so the phone can share its location.
 
+## Automatic tracking (no recording needed)
+
+A web page can't use GPS in the background, so a free tracker app on the phone does it: **Overland** on iPhone or **GPSLogger** on Android. It sends points to a small Google Apps Script web app in the walker's own Google account (`tracker/receiver.gs`), which keeps only points around Ghent at walking speed (no driving, cycling or tram) in a Google Sheet for 180 days. The app reads new points whenever it's opened and every few minutes while open. Nothing is stored in this public repository.
+
+Set it up in the app: Explore › Your walks › *Set up automatic tracking*. The app fills in a random secret token in the receiver code it gives you.
+
 ## Automatic sync from Garmin (via Strava)
 
 The page can only record GPS while it's open. Walks recorded in the background by a Garmin watch (or any app that uploads to Strava) are synced automatically:
