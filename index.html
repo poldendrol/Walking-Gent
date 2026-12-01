@@ -1748,6 +1748,7 @@ function openExplore() {
       <span class="li-text"><strong>${esc(h.name)}</strong>${bar(st.done, st.total)}<span>${st.done} of ${st.total} streets · ${(st.len / 1000).toFixed(1)} km</span></span>
       <span class="dist">${Math.floor(100 * st.done / Math.max(1, st.total))}%</span></button></li>`).join("")}</ul>
     <div class="group-h">Your walks</div>
+    ${phoneCard()}
     ${syncCard()}
     <div class="row-actions">
       <button class="btn primary" id="gpxBtn" style="box-shadow:none">Import walks</button>
@@ -1756,7 +1757,7 @@ function openExplore() {
     </div>
     <label class="layer-row"><span class="li-text"><strong>Keep the screen on</strong><span class="saved" style="display:block">While your location is on, so your walk keeps being recorded</span></span>
       <span class="switch"><input type="checkbox" id="wakeCb" ${exp.wake ? "checked" : ""} aria-label="Keep the screen on"><span></span></span></label>
-    <p class="saved">This page records your walk only while it's open with your location on. With <b>automatic sync</b>, walks recorded by your Garmin (or any app that uploads to Strava) show up here by themselves. <b>Import walks</b> takes GPX files (Strava, Komoot…) and Google location history: the Timeline export from Google Maps on your phone (Settings › Location › Timeline › Export) or Takeout's Records.json and Semantic Location History files. Only walking counts. Everything stays on this phone.</p>
+    <p class="saved">This page itself records your walk only while it's open with your location on. With <b>automatic tracking</b>, a tracker app on your phone picks up every walk in the background. With <b>automatic sync</b>, walks recorded by your Garmin (or any app that uploads to Strava) show up here by themselves. <b>Import walks</b> takes GPX files (Strava, Komoot…) and Google location history: the Timeline export from Google Maps on your phone (Settings › Location › Timeline › Export) or Takeout's Records.json and Semantic Location History files. Only walking counts. Everything stays on this phone.</p>
     <div class="row-actions"><button class="btn" id="expReset">Start over</button></div>
     <p class="saved">${esc(EX.source)} · ${EX.generated || ""}</p>`;
   const B = $("sheetBody");
@@ -1765,11 +1766,12 @@ function openExplore() {
   $("gpxBtn").onclick = () => $("gpxFile").click();
   $("expExport").onclick = exportExp;
   wireSyncCard();
+  wirePhoneCard();
   $("expImport").onclick = () => $("expFile").click();
   $("wakeCb").onchange = e => { exp.wake = e.target.checked; saveExp(); exp.wake ? keepAwake() : (wakeLock && wakeLock.release(), wakeLock = null); };
   $("expReset").onclick = e => {
     if (e.target.dataset.c !== "1") { e.target.dataset.c = "1"; e.target.textContent = "Tap again to erase all progress"; return; }
-    exp = { track: [], manual: [], ach: {}, hoodsDone: {}, streetsDone: {}, found: {}, wake: exp.wake, seenIntro: true, sync: { key: exp.sync.key, ids: [] } }; saveExp(true);
+    exp = { track: [], manual: [], ach: {}, hoodsDone: {}, streetsDone: {}, found: {}, wake: exp.wake, seenIntro: true, sync: { key: exp.sync.key, ids: [] }, phone: { ...exp.phone } }; saveExp(true);
     visited.clear(); saveVisited(); refreshDiscoveries();
     for (const s of EX.streets) { s.seen.fill(0); s.hits = 0; s.manual = false; }
     restyle(EX.streets); updateBrand(); openExplore(); status("Progress erased. Ghent is new again.");
@@ -2009,6 +2011,7 @@ $("expFile").onchange = async e => {
     exp.track = exp.track.concat(j.track);
     exp.manual = [...new Set([...exp.manual, ...(j.manual || [])])];
     for (const k of ["ach", "hoodsDone", "streetsDone", "found"]) for (const id in j[k] || {}) exp[k][id] = Math.min(exp[k][id] || Infinity, j[k][id]);
+    if (j.phone && j.phone.url && !exp.phone.url) exp.phone = { url: j.phone.url, token: j.phone.token, since: 0 };
     if (j.sync) { exp.sync.key = exp.sync.key || j.sync.key; exp.sync.ids = [...new Set([...exp.sync.ids, ...(j.sync.ids || [])])]; }
     replayTrack(); EX.streets.forEach(s => (s.manual = exp.manual.includes(s.id)));
     saveExp(true); restyle(EX.streets); checkProgress(true); openExplore(); status("Progress restored");
@@ -2178,6 +2181,160 @@ function openSyncKey() {
   };
 }
 
+// ---- automatic tracking: phone logger app → your Google Sheet → this app ----
+// A background location app (Overland on iPhone, GPSLogger on Android) sends points to a
+// tiny Google Apps Script web app (tracker/receiver.gs) in the walker's own Google account.
+// It keeps only points around Ghent at walking speed. The app reads new points on open.
+exp.phone = Object.assign({ url: null, since: 0, token: null }, exp.phone || {});
+let phoneInfo = null, phoneBusy = false, phoneChecked = 0;
+const phoneEndpoint = () => exp.phone.url ? exp.phone.url + (exp.phone.url.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(exp.phone.token) : null;
+async function phoneSyncNow(manual) {
+  if (!exp.phone.url || !EX || phoneBusy) return;
+  phoneBusy = true; phoneChecked = Date.now();
+  try {
+    const changed = new Set(), foundBefore = Object.keys(exp.found).length, doneBefore = totals().namesDone;
+    let got = 0, pts = 0, more = true, j = null;
+    for (let round = 0; more && round < 10; round++) {
+      const r = await fetch(phoneEndpoint() + "&since=" + exp.phone.since + "&t=" + Date.now(), { cache: "no-store" });
+      j = await r.json();
+      if (j.result !== "ok") { phoneInfo = { bad: j.error || "error" }; if (manual) status("Your tracker didn't accept the request: " + (j.error || "unknown error"), 7000); return; }
+      const P = j.points || [];
+      if (P.length) {
+        const seg = P.filter(p => !(p[3] > MAX_ACC)).map(p => [p[1], p[2], p[0]]);
+        pts += importSegments([seg], changed);
+        exp.phone.since = Math.max(exp.phone.since, P[P.length - 1][0]);
+        got += P.length;
+      }
+      more = !!j.more;
+    }
+    phoneInfo = { total: j.total, last: j.last };
+    saveExp(true);
+    if (!got) { if (manual) status(j.total ? "You're up to date: no new walking since last time." : "Connected. No points yet: walk a bit with the tracker app on.", 6000); return; }
+    restyle(changed); checkProgress(false); refreshDiscoveries();
+    const ns = totals().namesDone - doneBefore, nf = Object.keys(exp.found).length - foundBefore;
+    if (manual || ns || nf) status(`Picked up your walking${pts ? ` · ${ns} new street${ns === 1 ? "" : "s"} explored` : " (none inside the ring)"}${nf ? ` · ${nf} new discoveries` : ""}`, 7000);
+  } catch (e) { console.warn("tracker sync failed", e); phoneInfo = { offline: true }; if (manual) status("Couldn't reach your tracker. Are you online, and is the web app URL right?", 7000); }
+  finally { phoneBusy = false; }
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && Date.now() - phoneChecked > SYNC_RECHECK_MS) phoneSyncNow(false);
+});
+setInterval(() => { if (document.visibilityState === "visible" && Date.now() - phoneChecked > SYNC_RECHECK_MS) phoneSyncNow(false); }, 60 * 1000);
+
+function phoneCard() {
+  if (!exp.phone.url) return `<div class="fact"><b>Automatic tracking</b><br>Let your phone pick up every walk by itself, without starting anything or keeping this page open. A free tracker app runs in the background and your streets fill in the next time you open Ghent Explorer.
+    <div class="row-actions" style="margin-top:10px"><button class="btn primary" id="phSetup" style="box-shadow:none">Set up automatic tracking</button></div></div>`;
+  const i = phoneInfo || {};
+  const fmt = t => new Date(t).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+  const line = i.bad ? "The tracker refused the request. Check the web app URL." : i.offline ? "Couldn't reach the tracker just now."
+    : i.total != null ? (i.total ? `Last walking point received ${fmt(i.last)}.` : "Connected. Waiting for your first walk.") : "Connected.";
+  return `<div class="fact"><b>Automatic tracking · on</b><br><span class="saved">${esc(line)} Walks show up here every time you open the app.</span>
+    <div class="row-actions" style="margin-top:10px"><button class="btn primary" id="phCheck" style="box-shadow:none">Check now</button><button class="btn" id="phSettings">Settings</button></div></div>`;
+}
+function wirePhoneCard() {
+  const on = (id, fn) => { if ($(id)) $(id).onclick = fn; };
+  on("phSetup", () => openPhoneSetup(1));
+  on("phSettings", () => openPhoneSetup(3));
+  on("phCheck", async () => { await phoneSyncNow(true); if ($("phCheck")) openExplore(); });
+}
+function phoneSheet(title, html) {
+  $("sheetTitle").textContent = title;
+  $("sheetMeta").innerHTML = `<span>Phone tracker → your Google Sheet → Ghent Explorer</span>`;
+  $("sheetBody").innerHTML = html + `<div class="row-actions"><button class="btn" id="phBack">Back</button></div>`;
+  $("phBack").onclick = openExplore;
+  $("sheetBody").scrollTop = 0; openSheet();
+}
+async function copyText(text, fallbackEl) {
+  try { await navigator.clipboard.writeText(text); status("Copied"); }
+  catch (e) { const t = $(fallbackEl); if (t) { t.select(); document.execCommand && document.execCommand("copy"); status("Copied"); } }
+}
+async function receiverCode() {
+  if (!exp.phone.token) { exp.phone.token = b64uEnc(crypto.getRandomValues(new Uint8Array(24))); saveExp(true); }
+  const r = await fetch("tracker/receiver.gs", { cache: "no-cache" });
+  return (await r.text()).replace("__TOKEN__", exp.phone.token);
+}
+function overlandLink() { return "overland://setup?" + new URLSearchParams({ url: phoneEndpoint(), device_id: "phone" }); }
+function gpsloggerUrl() { return phoneEndpoint() + "&lat=%LAT&lon=%LON&time=%TIMESTAMP&acc=%ACC&spd=%SPD"; }
+async function openPhoneSetup(step) {
+  if (step === 1) {
+    const code = await receiverCode().catch(() => null);
+    if (!code) { status("Couldn't load the tracker code. Are you online?", 6000); return; }
+    phoneSheet("Automatic tracking · 1 of 3", `
+      <div class="fact">A web page can't follow you in the background, so a free tracker app on your phone does that. It sends your points to a small inbox in <b>your own Google account</b>, which keeps only walking around Ghent. Ghent Explorer reads it whenever you open it. Setting it up takes about 5 minutes, once. After that you never have to start or record anything.</div>
+      <div class="group-h">1 · Make your inbox on Google</div>
+      <p class="saved" style="font-size:14px">Open <a href="https://script.google.com/home/projects/create" target="_blank" rel="noopener">script.google.com › New project</a> (sign in with Google). Delete the text that's there, paste the code below and tap <b>Save</b> (💾).</p>
+      <div class="field"><textarea id="ph-code" rows="5" readonly style="font-family:ui-monospace,monospace;font-size:11px">${esc(code)}</textarea></div>
+      <div class="row-actions"><button class="btn primary" id="ph-copy" style="box-shadow:none">Copy code</button></div>
+      <p class="saved" style="font-size:14px">Pick <b>setup</b> next to <b>Run</b> and tap <b>Run</b>. Google asks for permission: <b>Review permissions</b> › your account › <b>Advanced</b> › <b>Go to project (unsafe)</b> › <b>Allow</b>. (It says unsafe only because you wrote the project yourself and Google hasn't reviewed it.)</p>
+      <p class="saved" style="font-size:14px">Then <b>Deploy</b> › <b>New deployment</b> › ⚙ › <b>Web app</b>. Execute as: <b>Me</b>. Who has access: <b>Anyone</b>. Tap <b>Deploy</b> and copy the <b>Web app URL</b>.</p>
+      <div class="group-h">2 · Paste the web app URL</div>
+      <div class="field"><input type="url" id="ph-url" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off" spellcheck="false" value="${esc(exp.phone.url || "")}"></div>
+      <div class="row-actions"><button class="btn primary" id="ph-test" style="box-shadow:none">Connect</button></div>`);
+    $("ph-copy").onclick = () => copyText(code, "ph-code");
+    $("ph-test").onclick = async () => {
+      const url = $("ph-url").value.trim().split("?")[0];
+      if (!/^https:\/\/script\.google(usercontent)?\.com\/.+\/exec$/.test(url)) { status("Paste the Web app URL: it starts with https://script.google.com/macros/s/ and ends in /exec.", 7000); return; }
+      status("Checking your inbox…", 0);
+      try {
+        const r = await fetch(url + "?token=" + encodeURIComponent(exp.phone.token) + "&since=" + Date.now(), { cache: "no-store" });
+        const j = await r.json();
+        if (j.result !== "ok") { status(j.error === "wrong token" ? "That inbox has a different code. Copy the code again, paste it over the old one, save, and Deploy › Manage deployments › edit › New version." : "The inbox answered with an error: " + (j.error || "unknown"), 9000); return; }
+      } catch (e) { status("Couldn't reach it. Check that Who has access is “Anyone”, then try again.", 8000); return; }
+      exp.phone.url = url; saveExp(true); status("Connected", 2500);
+      openPhoneSetup(2);
+    };
+    return;
+  }
+  if (step === 2) {
+    const ep = phoneEndpoint(), gl = gpsloggerUrl();
+    phoneSheet("Automatic tracking · 2 of 3", `
+      <div class="fact">Your inbox works. Now install the tracker app on the phone you carry on walks.</div>
+      <div class="group-h">📱 iPhone: Overland</div>
+      <p class="saved" style="font-size:14px">Install <a href="https://apps.apple.com/app/overland-gps-tracker/id1292426766" target="_blank" rel="noopener">Overland GPS Tracker</a> (free), open it once, then tap:</p>
+      <div class="row-actions"><a class="btn primary" href="${esc(overlandLink())}" style="box-shadow:none">Connect Overland</a></div>
+      <p class="saved" style="font-size:14px">Allow location <b>Always</b>. In Overland's <b>Settings</b> choose: Tracking Mode <b>Standard</b> · Desired Accuracy <b>10m</b> · Activity Type <b>Fitness</b> · Pause Updates Automatically <b>on</b> · Resume with Geofence <b>100m</b> · Send Interval <b>5 minutes</b>. Then switch tracking <b>on</b> on the Tracker screen and leave it on.</p>
+      <div class="group-h">🤖 Android: GPSLogger</div>
+      <p class="saved" style="font-size:14px">Install <a href="https://play.google.com/store/apps/details?id=com.mendhak.gpslogger" target="_blank" rel="noopener">GPSLogger</a> (free). In its menu: <b>Logging details › Log to custom URL</b>: switch it on and paste this as the URL (HTTP method <b>GET</b>):</p>
+      <div class="field"><textarea id="ph-gl" rows="3" readonly style="font-family:ui-monospace,monospace;font-size:11px">${esc(gl)}</textarea></div>
+      <div class="row-actions"><button class="btn" id="ph-glcopy">Copy URL</button></div>
+      <p class="saved" style="font-size:14px">Then in <b>General options</b> turn on <b>Start on bootup</b> and <b>Start logging on app launch</b>, set <b>Performance › Logging interval</b> to <b>15 seconds</b>, allow location <b>all the time</b>, turn off battery optimisation for GPSLogger, and tap <b>Start</b>.</p>
+      <details class="saved" style="font-size:13px"><summary>Other apps</summary>Any logger that can POST Overland or OwnTracks JSON, or call a URL with lat/lon, can send here:<br><code style="word-break:break-all">${esc(ep)}</code></details>
+      <div class="row-actions"><button class="btn primary" id="ph-done" style="box-shadow:none">Done</button></div>`);
+    $("ph-glcopy").onclick = () => copyText(gl, "ph-gl");
+    $("ph-done").onclick = () => openPhoneSetup(3);
+    return;
+  }
+  phoneSheet("Automatic tracking · settings", `
+    <div class="fact">From now on just walk. The tracker sends your points in the background, the inbox keeps the walking around Ghent, and your streets fill in whenever you open Ghent Explorer (and every few minutes while it's open).</div>
+    <p class="saved" style="font-size:14px">Your points live in a Google Sheet called “Ghent Explorer · walked points” in your Google Drive. Only points around Ghent at walking speed are kept, for 180 days. Driving, cycling and the tram are left out.</p>
+    <div class="row-actions"><button class="btn primary" id="ph-check" style="box-shadow:none">Check now</button><button class="btn" id="ph-apps">Tracker app setup</button></div>
+    <div class="group-h">Use on another phone or browser</div>
+    <p class="saved" style="font-size:14px">Copy this link and open it there (it holds your inbox's address and code). Back up progress also saves it.</p>
+    <div class="field"><input type="text" id="ph-share" readonly value="${esc(APP_URL + "#tracker=" + encodeURIComponent(phoneEndpoint() || ""))}" style="font-family:ui-monospace,monospace;font-size:11px"></div>
+    <div class="row-actions"><button class="btn" id="ph-sharecopy">Copy link</button><button class="btn" id="ph-redo">Start setup again</button><button class="btn" id="ph-off">Turn off here</button></div>`);
+  $("ph-check").onclick = async () => { await phoneSyncNow(true); };
+  $("ph-apps").onclick = () => openPhoneSetup(2);
+  $("ph-sharecopy").onclick = () => copyText($("ph-share").value, "ph-share");
+  $("ph-redo").onclick = () => openPhoneSetup(1);
+  $("ph-off").onclick = e => {
+    if (e.target.dataset.c !== "1") { e.target.dataset.c = "1"; e.target.textContent = "Tap again: stop reading the tracker here"; return; }
+    exp.phone.url = null; saveExp(true); phoneInfo = null; openExplore(); status("This phone no longer reads the tracker. Your explored streets stay.");
+  };
+}
+// A link from another phone: #tracker=<web app URL with token>
+function handleTrackerLink() {
+  const m = location.hash.match(/tracker=([^&]+)/); if (!m) return false;
+  history.replaceState(null, "", APP_URL);
+  try {
+    const u = new URL(decodeURIComponent(m[1])), tok = u.searchParams.get("token");
+    if (!tok || !/^script\.google(usercontent)?\.com$/.test(u.hostname)) throw 0;
+    u.search = "";
+    exp.phone.url = u.toString(); exp.phone.token = tok; saveExp(true);
+    status("Automatic tracking is on for this phone too", 5000);
+  } catch (e) { status("That tracker link isn't complete.", 6000); }
+  return true;
+}
+
 // ---- layers ----
 function toggleStreets() { showStreets = !showStreets; showStreets ? streetLayer.addTo(map) : map.removeLayer(streetLayer); }
 function toggleHoods() { showHoods = !showHoods; showHoods ? hoodLayer.addTo(map) : map.removeLayer(hoodLayer); syncLabels(); }
@@ -2206,8 +2363,10 @@ const exploreReady = ringReady.then(() => fetch("data/streets.json", { cache: "n
   replayTrack();
   drawExplore();
   checkProgress(true);
+  handleTrackerLink();
   if (handleStravaReturn()) return;
   syncNow(false);
+  phoneSyncNow(false);
   if (!exp.seenIntro) { exp.seenIntro = true; saveExp(); setTimeout(openExplore, 600); }
 }).catch(err => { console.error(err); status("Couldn't load the list of streets.", 6000); });
 
